@@ -66,7 +66,6 @@ from torch_spyre._inductor.codegen.compute_ops import num_bytes
 from torch_spyre._inductor.codegen.opspec_utils import (
     PARALLEL,
     REDUCTION,
-    align_reshape_plan,
     buf_id,
     core_divisions,
     operand_indexing,
@@ -322,6 +321,7 @@ class Buffer:
     the allocation dict a second time: a func parameter of its own
     (``arg_index >= 0``), a baked constant (``base_elements``), or the kernel's one
     HBM pool (``pool_offset``, added to the ``SlotKind.POOL`` parameter).
+    LX buffers use a constant element offset and take no parameter.
     """
 
     buf_id: str  # opspec_utils.buf_id(arg)
@@ -404,6 +404,7 @@ class Surface(enum.Enum):
     BARE = enum.auto()
     REDUCE = enum.auto()
     GENERIC = enum.auto()
+    NUMERIC_CAST = enum.auto()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -893,29 +894,6 @@ def _reads_stick_head(arg: TensorArg) -> bool:
     return not getattr(coord, "free_symbols", None) and int(arg.device_size[-1]) > 1
 
 
-def _spreads_head_per_row(arg: TensorArg) -> bool:
-    """Whether this INPUT's head read must spread a DIFFERENT element per row, wide.
-
-    A head read (``_reads_stick_head``) narrows the operand to one element per
-    stick and leaves the load unit to spread that element across the lanes.  The
-    spread moves two bytes, so it is sound for a two-byte format.  For a four-byte
-    one it is not: measured on the device with a ``(256, 1)`` fp32 operand against
-    a ``(256, 64)`` one, every fourth lane carries the operand and the other three
-    carry zeros, for ``add``, ``sub``, ``mul``, ``gt`` and ``eq`` alike, while the
-    same ops at fp16 and the same shape at fp32 with a whole stick per row (the
-    ``(1, 64)`` operand) are exact.  The wrong result is silent -- the kernel
-    compiles and runs -- so this is refused where the head read is decided.
-
-    Only an operand that carries MORE THAN ONE value is asked: one element per row
-    needs a spread per row.  A single value (every non-stick axis extent one, as a
-    full reduction's scalar is) is measured exact at fp32 (``x / x.sum()``), so it
-    keeps reading as before.
-    """
-    if not _reads_stick_head(arg) or num_bytes(arg.device_dtype) <= 2:
-        return False
-    return any(int(size) > 1 for size in arg.device_size[:-1])
-
-
 def _reads_every_lane(arg: TensorArg, out: TensorArg) -> bool:
     """Whether this INPUT is a scalar the op should read a whole STICK of.
 
@@ -982,7 +960,7 @@ def _lane_walking(arg: TensorArg, out: TensorArg) -> TensorArg:
     its lane axis stops being pinned and starts following the output's.  Every
     later derivation then reads a plain broadcast operand: ``_reads_stick_head``
     no longer recognises it (its innermost coordinate now carries a symbol, so
-    nothing narrows the tile), ``align_reshape_plan`` still says broadcast, and
+    nothing narrows the tile), its outer axes still require broadcast, and
     ``operand_indexing`` renders ``(0, .., d_last)`` from the coordinates as they
     now stand rather than from a shape it has to be taught to invent.
 
@@ -1088,8 +1066,8 @@ def _parallel_surface(
 ) -> tuple[Surface, Indexing | None]:
     """Which shape carries a non-reducing payload whose operands are ALIGNED.
 
-    Nothing is *derived* here and nothing needs to be: ``align_reshape_plan`` has
-    already answered that every operand's coordinates and extents equal the
+    The planner has already checked that every operand's coordinates and extents
+    equal the
     output's, which is precisely the identity condition, so the maps are known
     rather than read off the coordinates.  Deriving them instead would make the
     emitted form of ``add`` hostage to the dim-reuse rule ``reduction_indexing``
@@ -1123,10 +1101,8 @@ def _broadcast_surface(
 ) -> tuple[Surface, Indexing | None]:
     """The same question for operands that do NOT all match the output.
 
-    ``align_reshape_plan`` is the switch between this and ``_parallel_surface``:
-    it answers ``None`` exactly when an operand's coordinates and extents are the
-    output's, and an operand it has something to say about is one whose map row has
-    to be read off the coordinates (``operand_indexing``).
+    The planner selects this surface when an operand's coordinates or extents
+    differ from the output's. Its indexing map is derived by ``operand_indexing``.
 
     Every row is derived, including the aligned operands' (which come back as the
     identity), because ``indexing_maps`` is one attribute: a generic states a row
@@ -1145,6 +1121,7 @@ def _broadcast_surface(
             accesses[buf_id(arg)].extent,
             list(out.device_coordinates),
             out_extent,
+            allow_outer_permutation=True,
         )
         for arg in inputs
     )
@@ -1213,21 +1190,8 @@ def _access(
 # reads no spec, so it cannot discover a reason to refuse half-way through.
 
 
-# The memory-planning spaces this emitter recognises, each named once.  LX is
-# on-chip scratchpad with no base the kernel is given, so an LX buffer is carried
-# as an SSA value; ``hbm_pool`` is an offset into a base the kernel IS given.
-THREADED_SPACES: tuple[str, ...] = ("lx",)
+# LX offsets and HBM pool offsets are both supplied in bytes by memory planning.
 POOL_SPACE = "hbm_pool"
-
-
-def is_threaded(arg: TensorArg) -> bool:
-    """Whether this buffer is carried as an SSA value: no base, no view, no store.
-
-    True for LX only, because nothing hands the kernel an LX base to store to.  A
-    threaded value cannot cross a compute stage, which is what
-    ``_check_owned_buffers`` refuses.
-    """
-    return any(space in (arg.allocation or {}) for space in THREADED_SPACES)
 
 
 def pool_offset_of(arg: TensorArg) -> int | None:
@@ -1302,6 +1266,23 @@ def _buffer(
     emitted from.  ``layout`` and ``elems`` are the other derivations' answers,
     passed in rather than re-derived.
     """
+    if "lx" in (arg.allocation or {}):
+        offset = arg.allocation["lx"]
+        width = num_bytes(arg.device_dtype)
+        if offset is None or int(offset) < 0 or int(offset) % width:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: buffer {arg.name!r} needs a nonnegative, "
+                "element-aligned LX byte offset"
+            )
+        assert arg.arg_index < 0, "an LX buffer must not be a kernel argument"
+        return Buffer(
+            buf_id=buf_id(arg),
+            arg_index=-1,
+            elems=elems,
+            layout=layout,
+            base_elements=int(offset) // width,
+            space="LX",
+        )
     pool_offset = pool_offset_of(arg)
     if pool_offset is not None:
         # An offset is emittable only where a base to add it to exists, which is
@@ -1340,9 +1321,8 @@ def _buffer(
             space="HBM",
             pool_offset=pool_offset,
         )
-    # ``arg_index`` stays -1 for buffers the frontend does not pass to the
-    # kernel, which today means an LX or HBM-pool allocation.  This emitter
-    # constructs HBM memory views only.
+    # Local and pooled allocations were handled above. All other buffers need
+    # an address supplied by the wrapper.
     if arg.arg_index < 0:
         raise NotImplementedError(
             f"OpSpec->KTIR: buffer {arg.name!r} is not a kernel argument "
@@ -1434,10 +1414,7 @@ def _op_specs(specs: Sequence[Any]) -> Iterator[OpSpec]:
 # How a kernel comes to own a buffer, keyed by the kind
 # ``KernelPlan._check_owned_buffers`` works in, so one refusal covers both.
 _OWNERSHIP: dict[str, str] = {
-    "threaded": (
-        "its allocation is lx, so it is threaded as a value rather than stored "
-        "and loaded"
-    ),
+    "local": "its allocation is lx, so it lives in per-core scratchpad memory",
     "pooled": (
         "its allocation is hbm_pool, so it lives in a pool tensor the wrapper "
         "allocates for this one call and frees after it"
@@ -1601,37 +1578,21 @@ class KernelPlan:
         self._check_owned_buffers(self.steps)
 
     def _check_owned_buffers(self, steps: Sequence[Step]) -> None:
-        """A buffer this kernel owns must be produced before it is read, and read.
+        """Local and pooled intermediates must be produced and consumed here.
 
-        BOTH ENDS, and for both kinds of owned buffer -- threaded and pooled --
-        because neither kind's memory outlives the call: a threaded value has
-        none, and a pooled one sits in a tensor the wrapper allocates before
-        ``.run()`` and frees after it.  Either end missing means the fusion
-        decision and the kernel boundary disagree, and the buffer needs
-        materialising instead.
-
-        The stage crossing is asked of threaded buffers only.  A threaded value
-        cannot cross a compute stage, because each stage's schedule is extracted
-        into a module of its own; a pooled buffer has a base and so crosses as a
-        passed-in buffer does.  The refusal names ``LX_PLANNING=0``, that being
-        the flag which stops a buffer being threaded.
+        Both survive compute group extraction through explicit memory accesses;
+        neither allocation is owned by a different kernel.
         """
-        # ``buf_id -> "threaded" | "pooled"``, produced and not yet read.  The
-        # kind is kept because it decides which refusal the unread end raises.
         unread: dict[str, str] = {}
         produced: set[str] = set()
-        # The stage each owned buffer was produced in, so that a read from a
-        # different one is recognised.  The stage counter runs across the whole
-        # tree, so "another stage" is exactly "another step", loop bodies included.
-        produced_in: dict[str, int] = {}
 
         def kind_of(access: Access) -> str | None:
-            """ "threaded" / "pooled" for a buffer the kernel owns, else None."""
-            if access.buffer is None:
-                return "threaded"
+            assert access.buffer is not None
+            if access.buffer.space == "LX":
+                return "local"
             if access.buffer.pool_offset is not None:
                 return "pooled"
-            return None  # passed in: its memory outlives the call
+            return None
 
         def walk(steps: Sequence[Step]) -> None:
             for step in steps:
@@ -1649,24 +1610,10 @@ class KernelPlan:
                             "this kernel produces it; its producer is in another "
                             "kernel, which needs the buffer materialised"
                         )
-                    if kind == "threaded" and produced_in[read_id] != step.stage:
-                        raise NotImplementedError(
-                            f"OpSpec->KTIR: buffer {read_id!r} is an intermediate "
-                            "this kernel owns, so it is threaded as a value -- but "
-                            f"it is written in stage {produced_in[read_id]} and read "
-                            f"in stage {step.stage}, and a value cannot cross a "
-                            "compute stage: the backend aborts on it. LX planning "
-                            "claimed this buffer, and LX is scratchpad with no base "
-                            "to address it by, which is what makes it threaded; set "
-                            "LX_PLANNING=0 so it stays an ordinary HBM buffer that "
-                            "the wrapper allocates and passes, and this kernel emits "
-                            "a store and a load instead"
-                        )
                     unread.pop(read_id, None)
-                kind = "threaded" if not step.store else kind_of(step.out)
+                kind = kind_of(step.out)
                 if kind is not None:
                     produced.add(step.out_buf_id)
-                    produced_in[step.out_buf_id] = step.stage
                     unread[step.out_buf_id] = kind
 
         walk(steps)
@@ -1715,6 +1662,11 @@ class KernelPlan:
                 raise NotImplementedError(
                     f"OpSpec->KTIR: unexpected spec entry {type(entry).__name__}"
                 )
+            if entry.op in ("dl16tofp32", "fp32todl16"):
+                stage = self._next_stage
+                self._next_stage += 1
+                steps.append(self._numeric_cast_step(entry, loops, stage))
+                continue
             if entry.op not in KtirBuilder.RECIPES:
                 raise NotImplementedError(
                     f"OpSpec->KTIR: op {entry.op!r} is not supported yet "
@@ -1744,6 +1696,99 @@ class KernelPlan:
             steps.append(self._compute_step(entry, loops, stage))
         return tuple(steps)
 
+    def _numeric_cast_step(
+        self, spec: OpSpec, loops: Sequence[LoopSpec], stage: int
+    ) -> ComputeStep:
+        """Preserve physical strides while placing the packet axis at rank - 3."""
+        import sympy
+
+        inputs = [arg for arg in spec.args if arg.is_input]
+        outputs = [arg for arg in spec.args if not arg.is_input]
+        if len(inputs) != 1 or len(outputs) != 1 or spec.is_reduction:
+            raise NotImplementedError("numeric cast requires one input and output")
+        source, target = inputs[0], outputs[0]
+        native, wide = (source, target) if spec.op == "dl16tofp32" else (target, source)
+        if (
+            native.device_dtype != DataFormats.SEN169_FP16
+            or wide.device_dtype != DataFormats.IEEE_FP32
+            or _arrangement(native) != ElementArrangement.STANDARD
+            or _arrangement(wide) not in STAGGERED_EAS
+        ):
+            raise NotImplementedError(
+                "numeric cast requires Standard DL16 and Staggered FP32"
+            )
+        accesses = []
+        for arg in (source, target):
+            rank = len(arg.device_size)
+            lanes = 64 if arg is native else 32
+            if rank < 2 or arg.device_size[-1] != lanes:
+                raise NotImplementedError("numeric cast requires whole physical sticks")
+            lane = arg.device_coordinates[-1]
+            if not isinstance(lane, sympy.Mod) or lane.args[1] != lanes:
+                raise NotImplementedError("numeric cast requires a lane coordinate")
+            chunk = sympy.floor(lane.args[0] / lanes)
+            axes = [
+                i
+                for i, coord in enumerate(arg.device_coordinates[:-1])
+                if coord == chunk
+            ]
+            if len(axes) != 1:
+                raise NotImplementedError("numeric cast requires one packet axis")
+            access = self._access_of(
+                dataclasses.replace(
+                    arg, element_arrangement=ElementArrangement.STANDARD
+                ),
+                _levels(spec, loops),
+            )
+            # A row-major [row, chunk, lane] is [row, chunk, 1, lane]
+            # at the cast boundary. The singleton preserves contiguous memory
+            # and places chunks at rank - 3 without transposing the view.
+            add_row = rank > 2 and axes[0] == rank - 2
+            if not add_row and axes[0] != max(0, rank - 3):
+                raise NotImplementedError("numeric cast packet axis is unsupported")
+
+            def shape_with_row(values, unit):
+                return (*values[:-1], unit, values[-1]) if add_row else values
+
+            elems = access.elems
+            assert access.buffer is not None
+            buffer = dataclasses.replace(
+                access.buffer,
+                elems=elems,
+                layout=Layout(
+                    shape_with_row(access.buffer.layout.extent, 1),
+                    shape_with_row(access.buffer.layout.strides, lanes),
+                ),
+            )
+            accesses.append(
+                dataclasses.replace(
+                    access,
+                    buffer=buffer,
+                    elems=elems,
+                    extent=shape_with_row(access.extent, 1),
+                    index_coeffs=shape_with_row(
+                        access.index_coeffs, (0,) * len(access.index_coeffs[-1])
+                    ),
+                )
+            )
+        native_access, wide_access = (
+            accesses if spec.op == "dl16tofp32" else accesses[::-1]
+        )
+        expected = list(native_access.extent)
+        expected[max(0, len(expected) - 3)] *= 2
+        expected[-1] = 32
+        if tuple(expected) != wide_access.extent:
+            raise NotImplementedError("numeric cast physical shapes do not match")
+        return ComputeStep(
+            spec.op,
+            Surface.NUMERIC_CAST,
+            ((buf_id(source), accesses[0]),),
+            accesses[1],
+            buf_id(target),
+            True,
+            stage=stage,
+        )
+
     def _compute_step(
         self, spec: OpSpec, loops: Sequence[LoopSpec], stage: int
     ) -> ComputeStep:
@@ -1755,6 +1800,40 @@ class KernelPlan:
         emission has nothing left to derive.
         """
         out, inputs = validated_roles(spec)
+        staggered = [arg for arg in spec.args if _arrangement(arg) in STAGGERED_EAS]
+        if staggered:
+            # Elementwise arithmetic may operate directly on physical packets
+            # when every varying operand and the result share the permutation.
+            # A full row reduction is invariant under that same permutation.
+            for arg in spec.args:
+                if arg.device_dtype != DataFormats.IEEE_FP32:
+                    raise NotImplementedError("staggered arithmetic requires FP32")
+                if arg in staggered or _reads_stick_head(arg) or arg.replicated_scalar:
+                    continue
+                if spec.is_reduction and not arg.is_input:
+                    continue
+                raise NotImplementedError(
+                    "staggered arithmetic requires matching element orders"
+                )
+            if spec.is_reduction:
+                lane_symbols = staggered[0].device_coordinates[-1].free_symbols
+                if any(
+                    lane_symbols & coord.free_symbols
+                    for coord in out.device_coordinates
+                ):
+                    raise NotImplementedError(
+                        "staggered reduction must reduce the whole row"
+                    )
+            spec = dataclasses.replace(
+                spec,
+                args=[
+                    dataclasses.replace(
+                        arg, element_arrangement=ElementArrangement.STANDARD
+                    )
+                    for arg in spec.args
+                ],
+            )
+            out, inputs = validated_roles(spec)
         dtype = dtype_of(spec)
         recipe = KtirBuilder.RECIPES[spec.op]
         for arg in inputs:
@@ -1815,14 +1894,6 @@ class KernelPlan:
             for arg in inputs:
                 if _reads_every_lane(arg, out):
                     read.append(_lane_walking(arg, out))
-                elif _spreads_head_per_row(arg):
-                    raise NotImplementedError(
-                        f"OpSpec->KTIR: operand {arg.name!r} of op {spec.op!r} is "
-                        "one element per row spread across the lanes of a "
-                        f"{num_bytes(arg.device_dtype)}-byte format; the lane "
-                        "spread moves two bytes, so it returns the operand in "
-                        "every fourth lane and zeros in the rest"
-                    )
                 elif _reads_stick_head(arg):
                     read.append(
                         _squeezed(
@@ -1836,22 +1907,11 @@ class KernelPlan:
                 else:
                     read.append(arg)
             inputs = read
-            # ``align_reshape_plan`` is the SWITCH, not a refusal (see
-            # ``_broadcast_surface``).  Asked of every operand, because it is a
-            # property of the whole op: one broadcast operand makes the op a
-            # generic, and the aligned operands then need their (identity) rows
-            # stated alongside it.  Here rather than below the accesses, because the
-            # ARM is chosen on it and the surface is chosen from the arm; what needs
-            # the accesses is ``_broadcast_surface``, whose map rows are about TILE
-            # extents, and that call stays below them.
+            # Broadcasts and outer-axis permutations need explicit indexing maps.
+            # Compare the operand geometry before deriving the tile accesses.
             broadcast = any(
-                align_reshape_plan(
-                    list(arg.device_coordinates),
-                    [int(s) for s in arg.device_size],
-                    list(out.device_coordinates),
-                    [int(s) for s in out.device_size],
-                )
-                is not None
+                list(arg.device_coordinates) != list(out.device_coordinates)
+                or list(arg.device_size) != list(out.device_size)
                 for arg in inputs
             )
         # The op's spelling, chosen ONCE, from the whole request: the format, plus
@@ -1900,9 +1960,11 @@ class KernelPlan:
         # duplicating each other rather than sharing.  An *input* may legitimately
         # not follow one (every core reads the same operand), which is why this
         # asks the output only.
-        out_coeffs = accesses[buf_id(out)].index_coeffs
+        # Core-local buffers reuse the same addresses on every core. Validate
+        # work ownership from logical coordinates, not those local addresses.
+        _, out_rows = _divide(out, self._symbols, self._divisors)
         for level, division in enumerate(self.divisions):
-            if not any(row[level] for row in out_coeffs):
+            if not any(out_rows[level]):
                 raise NotImplementedError(
                     f"OpSpec->KTIR: work division splits {division.symbol} across "
                     f"{division.div} cores, but no device axis of the output "
@@ -1928,11 +1990,7 @@ class KernelPlan:
             attrs=attrs,
             dtype=dtype,
             broadcast=broadcast,
-            # A threaded buffer never reaches memory: it is carried as a value,
-            # so it gets no store, no func parameter, no view and no address.  A
-            # pooled one does reach memory -- at the pool base plus its offset --
-            # so it is stored like any passed-in buffer.
-            store=not is_threaded(out),
+            store=True,
         )
 
     def _access_of(
@@ -1964,30 +2022,33 @@ class KernelPlan:
         plain element type although the buffer holds fused statistics -- the mean
         out of the head of a pair's stick, as ``f16``.
         """
+        extent, rows = _divide(arg, self._symbols, self._divisors)
+        if "lx" in (arg.allocation or {}):
+            # LX allocations contain this core's shard, densely packed from
+            # the planned offset. Global core offsets belong only to HBM.
+            arg = dataclasses.replace(arg, device_size=list(extent))
+            rows = [tuple(0 for _ in row) for row in rows]
         layout, q = _solve_layout(arg, levels)
         elems = ElemTypes.of(arg.device_dtype, None if unfused else _arrangement(arg))
-        buffer = None
-        if not is_threaded(arg):
-            # A ``Buffer`` PER ACCESS, built from this arg's own layout and element
-            # types, and the registry keeps the first one.  The record does double
-            # duty -- identity and address, which must be shared because
-            # ``plan.parameters`` and ``KtirBuilder.bases`` are keyed by ``buf_id``;
-            # geometry and element type, which are per access.  Sharing both through
-            # one ``setdefault`` makes every stage's view of a buffer take the FIRST
-            # stage's element type, and a layernorm chain needs two: one base is
-            # viewed as ``memref<48x64x!spyreop.fp16_fused>`` where the pair
-            # is written and as ``memref<48x64xf16>`` where the mean is read out of
-            # the stick head.
-            buffer = _buffer(
-                arg,
-                layout,
-                elems,
-                bake_addresses=self.options.bake_addresses,
-                frontend_pool_allocation=self.options.frontend_pool_allocation,
-            )
-            self.buffers.setdefault(buf_id(arg), buffer)
+        # A ``Buffer`` PER ACCESS, built from this arg's own layout and element
+        # types, and the registry keeps the first one.  The record does double
+        # duty -- identity and address, which must be shared because
+        # ``plan.parameters`` and ``KtirBuilder.bases`` are keyed by ``buf_id``;
+        # geometry and element type, which are per access.  Sharing both through
+        # one ``setdefault`` makes every stage's view of a buffer take the FIRST
+        # stage's element type, and a layernorm chain needs two: one base is
+        # viewed as ``memref<48x64x!spyreop.fp16_fused>`` where the pair
+        # is written and as ``memref<48x64xf16>`` where the mean is read out of
+        # the stick head.
+        buffer = _buffer(
+            arg,
+            layout,
+            elems,
+            bake_addresses=self.options.bake_addresses,
+            frontend_pool_allocation=self.options.frontend_pool_allocation,
+        )
+        self.buffers.setdefault(buf_id(arg), buffer)
         # The divisions are the outermost levels, so their steps come first.
-        extent, rows = _divide(arg, self._symbols, self._divisors)
         if head:
             extent = (*extent[:-1], 1)
         return _access(arg, extent, [*rows, *q], layout, elems, buffer)
@@ -2559,7 +2620,7 @@ class Request:
 
     dtype: DataFormats | None
     # Whether any operand is broadcast against the output -- that is,
-    # ``align_reshape_plan`` has something to say about one of them.  A broadcast
+    # its coordinates or extents differ from the output. A broadcast
     # operand's map row has to be STATED, and only a generic can state one, so
     # this bit decides whether a whole-op ``NAMED`` arm can serve the request at
     # all.
@@ -2992,6 +3053,15 @@ class KtirBuilder:
                         self.bases[buffer.buf_id] = self.val(
                             arith.AddIOp(pool_base, self.icst_index(buffer.pool_offset))
                         )
+                    for buffer in self.plan.buffers.values():
+                        if (
+                            buffer.space == "LX"
+                            and buffer.buf_id not in self.plan.dropped
+                        ):
+                            assert buffer.base_elements is not None
+                            self.bases[buffer.buf_id] = self.icst_index(
+                                buffer.base_elements
+                            )
                     yield
                     func.ReturnOp([])  # no operands, matching the signature
             # Printed while the context is still alive.
@@ -3081,19 +3151,52 @@ class KtirBuilder:
         # The step's whole ``Request``, so this resolves the arm the plan chose the
         # surface from: an op with two spellings would otherwise get the default
         # one here and a body the surface below does not fit.
-        arm = self.RECIPES[step.op].arm(step.dtype, broadcast=step.broadcast)
+        arm = (
+            None
+            if step.surface is Surface.NUMERIC_CAST
+            else self.RECIPES[step.op].arm(step.dtype, broadcast=step.broadcast)
+        )
         ins = [self.operand(buf_id, access, step.stage) for buf_id, access in step.ins]
         match step.surface:
+            case Surface.NUMERIC_CAST:
+                value = self._emit_numeric_cast(ins, step)
             case Surface.BARE:
+                assert arm is not None
                 value = self._emit_bare(arm.binding(), ins, step)
             case Surface.REDUCE:
+                assert arm is not None
                 value = self._emit_reduce(arm.binding(), ins, step)
             case Surface.GENERIC:
+                assert arm is not None
                 value = self._emit_generic(arm.binding(), ins, step)
             case _:
                 raise AssertionError(f"unplanned surface {step.surface} of {step.op!r}")
+        if step.op == "mean":
+            assert step.store and step.out.buffer is not None, (
+                "mean without a memory boundary"
+            )
+            # Finish the reduction before starting a separate pointwise nest.
+            self.result(step.out_buf_id, step.out, value, step.stage)
+            value = self.operand(step.out_buf_id, step.out, -step.stage - 1)
+            _shape, elt, dest = self._destination(step)
+            rank = len(step.out.extent)
+            identity = ir.AffineMap.get_identity(rank)
+            scale = dict(step.attrs)["scale"]
+
+            def scale_mean(element, unused):
+                return arith.mulf(element, arith.ConstantOp(elt, scale))
+
+            value = linalg.generic(
+                inputs=[self.val(value)],
+                outputs=[dest],
+                indexing_maps=[identity, identity],
+                iterator_types=[PARALLEL] * rank,
+            )(scale_mean)
         self.result(
-            step.out_buf_id, step.out if step.store else None, value, step.stage
+            step.out_buf_id,
+            step.out if step.store else None,
+            value,
+            -step.stage - 1 if step.op == "mean" else step.stage,
         )
 
     # -- ktdp shapes -------------------------------------------------------
@@ -3401,6 +3504,15 @@ class KtirBuilder:
                 binding=_written_here(lambda mask, a, b: spyreop.select(mask, a, b)),
             ),
         ),
+        "mean": Recipe(
+            arity=1,
+            arms=Arm(
+                kind=BindingKind.COMBINER,
+                binding=lambda: arith.addf,
+                dtypes=(DataFormats.IEEE_FP32,),
+            ),
+            attrs=lambda info: {"scale": float(info["constants"]["scaling_factor"])},
+        ),
         "sum": Recipe(
             arity=1, arms=Arm(kind=BindingKind.COMBINER, binding=lambda: arith.addf)
         ),
@@ -3619,6 +3731,40 @@ class KtirBuilder:
             result_tensors=[ir.RankedTensorType.get(extents, elt_t)],
         )
 
+    def _emit_numeric_cast(self, ins: Sequence, step: ComputeStep):
+        """Index Staggered FP32 explicitly from Standard DL16 coordinates."""
+        extents, elt_t, dest = self._destination(step)
+        rank = len(extents)
+        coords = [ir.AffineDimExpr.get(i) for i in range(rank)]
+        lane = coords[-1]
+        packet_axis = max(0, rank - 3)
+        four = ir.AffineConstantExpr.get(4)
+        eight = ir.AffineConstantExpr.get(8)
+        coords[packet_axis] = coords[packet_axis] * 2 + ir.AffineExpr.get_floor_div(
+            lane % 8, four
+        )
+        coords[-1] = ir.AffineExpr.get_floor_div(lane, eight) * 4 + lane % 4
+        identity = ir.AffineMap.get_identity(rank)
+        staggered = ir.AffineMap.get(rank, 0, coords)
+        maps = [identity, staggered]
+        if step.op == "fp32todl16":
+            maps.reverse()
+
+        def body(element, unused):
+            return spyreop.numeric_cast(elt_t, element, step.op)
+
+        result = linalg.generic(
+            inputs=list(ins),
+            outputs=[dest],
+            indexing_maps=maps,
+            iterator_types=[PARALLEL] * rank,
+        )(body)
+        # OpSpec work division already chose these tensors' per-core extents.
+        self.val(result).owner.attributes["dataflow_scheduler.work_divided"] = (
+            ir.UnitAttr.get()
+        )
+        return result
+
     def _emit_reduce(self, combine: Callable, ins: Sequence, step: ComputeStep):
         """``linalg.reduce`` over ``step.reduce_dims``, folding with ``combine``.
 
@@ -3676,7 +3822,7 @@ class KtirBuilder:
         _extents, _elt_t, dest = self._destination(step)
         rank = len(indexing.iters)
         reducing = bool(step.reduce_dims)
-        attrs = dict(step.attrs)
+        attrs = {} if step.op == "mean" else dict(step.attrs)
 
         # A generic's region binds one argument per input and then the ``outs``
         # accumulator, so a reducing nest's accumulator arrives LAST.  A combiner
@@ -3685,7 +3831,11 @@ class KtirBuilder:
         # which is the order ``sub`` and ``realdiv`` pin.
         def body(*args):
             if reducing:
-                return payload(args[-1], *args[:-1], **attrs)
+                return (
+                    payload(*args[:-1], args[-1], **attrs)
+                    if step.op == "mean"
+                    else payload(args[-1], *args[:-1], **attrs)
+                )
             return payload(*args[:-1], **attrs)
 
         return linalg.generic(

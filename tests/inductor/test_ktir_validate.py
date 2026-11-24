@@ -201,9 +201,7 @@ def make_chained_op_specs(
     numbering advances over every arg rather than over the fresh inputs only.
 
     ``owned=True`` makes each intermediate an ``lx`` buffer instead: not passed
-    in, no address, threaded as a value. That is what memory planning produces by
-    default, and across a stage boundary it is refused -- so it is kept for the
-    test that pins that refusal, and for nothing else.
+    in, addressed by a fixed offset in ct_local memory across stages.
     """
     lx = {"lx": 0}
     specs, next_arg = [], 0
@@ -596,6 +594,72 @@ def make_plan_fusion(**overrides) -> ktir.PlanFusion:
     return ktir.PlanFusion(**entry)  # type: ignore[arg-type]
 
 
+def make_numeric_cast_spec(kind="dl16tofp32"):
+    row, col = sympy.symbols("row col", integer=True)
+    spec = make_op_spec(
+        kind,
+        inputs=1,
+        sizes=[[2, 3, 64], [2, 6, 32]],
+        coords_per_arg=[
+            [row, sympy.floor(col / 64), col % 64],
+            [row, sympy.floor(col / 32), col % 32],
+        ],
+        space={row: (2, 1), col: (192, 1)},
+        arrangements=[ElementArrangement.STANDARD, ElementArrangement.DL16_TO_FP32],
+    )
+    spec.args[1] = dataclasses.replace(spec.args[1], device_dtype=DataFormats.IEEE_FP32)
+    if kind == "fp32todl16":
+        spec.args = [
+            dataclasses.replace(arg, is_input=not arg.is_input) for arg in spec.args
+        ]
+    return spec
+
+
+def make_fp32_mean_spec():
+    row, feature = sympy.symbols("c0 c1")
+    return make_op_spec(
+        "mean",
+        inputs=1,
+        is_reduction=True,
+        dtype=DataFormats.IEEE_FP32,
+        sizes=[[2, 6, 32], [1, 2, 32]],
+        coords_per_arg=[
+            [row, sympy.floor(feature / 32), sympy.Mod(feature, 32)],
+            [sympy.Integer(0), row, sympy.Integer(0)],
+        ],
+        arrangements=[ElementArrangement.DL16_TO_FP32, ElementArrangement.STANDARD],
+        space={row: (2, 1), feature: (192, 1)},
+        op_info={"constants": {"scaling_factor": 1 / 192}},
+    )
+
+
+class TestRmsnormContracts(unittest.TestCase):
+    def test_staggered_arithmetic_rejects_a_standard_varying_operand(self):
+        row, chunk, lane = sympy.symbols("d0 d1 d2")
+        spec = make_op_spec(
+            "mul",
+            dtype=DataFormats.IEEE_FP32,
+            size=[2, 6, 32],
+            coords=[row, chunk, lane],
+            arrangements=[
+                ElementArrangement.DL16_TO_FP32,
+                ElementArrangement.STANDARD,
+                ElementArrangement.DL16_TO_FP32,
+            ],
+        )
+        with self.assertRaisesRegex(NotImplementedError, "matching element orders"):
+            ktir.build_kernel_plan([spec])
+
+    def test_numeric_cast_rejects_an_unconsumed_lx_output(self):
+        spec = make_numeric_cast_spec()
+        spec.args[1].allocation = {"lx": 0}
+        spec.args[1].arg_index = -1
+        with self.assertRaisesRegex(
+            NotImplementedError, "nothing in this kernel reads"
+        ):
+            ktir.build_kernel_plan([spec])
+
+
 class TestValidateRejections(unittest.TestCase):
     """One test per rejection ``build_kernel_plan`` is responsible for.
 
@@ -725,9 +789,8 @@ class TestValidateRejections(unittest.TestCase):
         specs[0].args[0].allocation = {"somewhere_new": 0x1000}
         self._rejects(specs, "is not HBM-allocated", bake_addresses=True)
 
-    def test_threaded_input_without_a_producer_rejected(self):
-        """An lx buffer this kernel reads but does not produce: threading it has
-        no value to read, so it needs materialising."""
+    def test_local_input_without_a_producer_rejected(self):
+        """The kernel must not read local memory owned by a different kernel."""
         specs = [make_op_spec(allocations=[{"lx": 0x1000}])]
         self._rejects(specs, "no op in this kernel produces it")
 
@@ -904,51 +967,24 @@ class TestBaseAddressElements(unittest.TestCase):
                 ktir._base_address_elements(self._arg(allocation))
 
 
-class TestThreadedAndPooledAreTwoQuestions(unittest.TestCase):
-    """The emitter's two questions about a planner-placed buffer, from ``allocation``.
+class TestLocalBuffers(unittest.TestCase):
+    def test_lx_offsets_are_element_aligned(self):
+        for offset in (None, -4, 3):
+            with self.subTest(offset=offset):
+                specs = make_chained_op_specs(owned=True)
+                specs[0].args[-1].allocation = {"lx": offset}
+                with self.assertRaisesRegex(NotImplementedError, "LX byte offset"):
+                    ktir.build_kernel_plan(specs)
 
-    ``is_threaded`` is how the kernel carries the value, ``pool_offset_of`` where
-    it lives, and the two spaces answer differently: LX has no base to store to, an
-    HBM-pool offset has one.  "Not passed in" is neither of these -- it is
-    ``arg_index < 0``, the frontend's own statement.
-    """
-
-    def test_a_passed_in_hbm_buffer_is_neither(self):
-        for arg in make_op_spec().args:
-            self.assertFalse(ktir.is_threaded(arg))
-            self.assertIsNone(ktir.pool_offset_of(arg))
-
-    def test_only_lx_is_threaded(self):
-        """The split: an LX intermediate is a value, a pooled one is an address."""
-        onstick, pooled = (
-            make_op_spec(allocations=[None, None, allocation]).args[-1]
-            for allocation in ({"lx": 0x1000}, {"hbm_pool": 0x2000})
-        )
-        self.assertTrue(ktir.is_threaded(onstick))
-        self.assertFalse(ktir.is_threaded(pooled))
-        self.assertIsNone(ktir.pool_offset_of(onstick))
-        self.assertEqual(ktir.pool_offset_of(pooled), 0x2000)
-
-    def test_an_unrecognised_allocation_is_neither_and_is_refused(self):
-        """Both are chosen on a positive signal, so an allocation this emitter does
-        not know is not silently threaded or pooled: it reaches the buffer
-        rejection, which is what ``arg_index < 0`` means there."""
+    def test_an_unrecognised_allocation_is_refused(self):
         spec = make_op_spec(allocations=[None, None, {"somewhere_new": 0}])
-        arg = spec.args[-1]
-        self.assertFalse(ktir.is_threaded(arg))
-        self.assertIsNone(ktir.pool_offset_of(arg))
-        self.assertEqual(arg.arg_index, -1)  # not passed in, per the fixture's rule
-        with self.assertRaises(NotImplementedError) as ctx:
+        with self.assertRaisesRegex(NotImplementedError, "is not a kernel argument"):
             ktir.build_kernel_plan([spec])
-        self.assertIn("is not a kernel argument", str(ctx.exception))
 
-    def test_a_threaded_buffer_nothing_reads_is_rejected(self):
-        """An intermediate whose consumer is in another kernel: not stored, and
-        not read here either, so the op that produced it would write nowhere."""
+    def test_a_local_buffer_nothing_reads_is_rejected(self):
         specs = [make_op_spec(allocations=[None, None, {"lx": 0x1000}])]
-        with self.assertRaises(NotImplementedError) as ctx:
+        with self.assertRaisesRegex(NotImplementedError, "nothing in this kernel"):
             ktir.build_kernel_plan(specs)
-        self.assertIn("nothing in this kernel", str(ctx.exception))
 
 
 class TestHbmPoolSlotsAndOffsets(unittest.TestCase):
@@ -1746,6 +1782,7 @@ class TestStepFieldsAgreeWithTheSurface(unittest.TestCase):
                     space={lanes: (2048, 32), rows: (256, 1)},
                 )
             ],
+            "numeric_cast": [make_numeric_cast_spec()],
             "onstick_reduction": make_onstick_sum_specs(),
             # A pointwise op whose payload is a ``spyreop`` intrinsic: the other
             # way onto ``Surface.GENERIC``, and the one that reaches it with no
@@ -1922,31 +1959,21 @@ class TestLoopDerivations(unittest.TestCase):
         self.assertIn("not a whole number of steps", str(ctx.exception))
 
 
-class TestAThreadedValueMayNotCrossAStage(unittest.TestCase):
-    """An owned intermediate read by a later stage is refused, and says what to set."""
-
-    def test_an_owned_intermediate_read_by_a_later_stage_is_refused(self):
-        with self.assertRaises(NotImplementedError) as caught:
-            ktir.build_kernel_plan(make_chained_op_specs(("add", "mul"), owned=True))
-        message = str(caught.exception)
-        self.assertIn("written in stage 0 and read in stage 1", message)
-        self.assertIn("cannot cross a compute stage", message)
-
-    def test_the_refusal_names_the_lx_flag_and_only_it(self):
-        """The actionable half: a reader must not have to guess the variable --
-        and must not be offered HBM_POOL_PLANNING=0, which fixes nothing here and
-        is not needed for a pooled intermediate either, since this path addresses
-        one."""
-        with self.assertRaises(NotImplementedError) as caught:
-            ktir.build_kernel_plan(make_chained_op_specs(("add", "mul"), owned=True))
-        message = str(caught.exception)
-        self.assertIn("LX_PLANNING=0", message)
-        self.assertNotIn("HBM_POOL_PLANNING", message)
-
-    def test_the_same_chain_is_accepted_when_the_intermediate_is_passed(self):
-        """The control, so the refusal is shown to be about the ALLOCATION only."""
-        steps = ktir.build_kernel_plan(make_chained_op_specs(("add", "mul"))).steps
-        self.assertEqual([step.stage for step in steps], [0, 1])
+class TestLocalBufferAcrossStages(unittest.TestCase):
+    def test_local_buffers_are_stored_and_take_no_parameter(self):
+        specs = make_chained_op_specs(("add", "mul"), owned=True)
+        for spec in specs:
+            for arg in spec.args:
+                if "lx" in (arg.allocation or {}):
+                    arg.allocation = {"lx": 4096}
+        plan = ktir.build_kernel_plan(specs)
+        self.assertEqual([step.stage for step in plan.steps], [0, 1])
+        self.assertTrue(all(step.store for step in plan.steps))
+        local = plan.steps[0].out.buffer
+        self.assertEqual(local.space, "LX")
+        self.assertEqual(local.base_elements, 2048)
+        self.assertNotIn(local, plan.parameter_buffers)
+        self.assertEqual(plan.steps[1].ins[0][1].buffer, local)
 
 
 class TestStagesAreNumbered(unittest.TestCase):
@@ -2075,7 +2102,6 @@ class TestPlanFusionRewrite(FusionCase):
         link = pair[0].args[-1]
         # Passed in, and neither threaded nor pooled: no planner placed it.
         self.assertGreaterEqual(link.arg_index, 0)
-        self.assertFalse(ktir.is_threaded(link))
         self.assertIsNone(ktir.pool_offset_of(link))
         self.assertTrue(link.kernel_local)
         self.assertEqual([spec.op for spec in fuse(pair)], ["absmax"])

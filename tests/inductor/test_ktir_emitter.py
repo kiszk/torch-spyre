@@ -28,7 +28,9 @@ import unittest
 from test_ktir_validate import (
     make_broadcast_op_spec,
     make_chained_op_specs,
+    make_fp32_mean_spec,
     make_nested_op_spec,
+    make_numeric_cast_spec,
     make_onstick_sum_specs,
     make_op_spec,
     make_pooled_chain,
@@ -974,13 +976,8 @@ class TestReplicatedScalarOperandEmission(unittest.TestCase):
     _mlir_ktdp_available(),
     "mlir_ktdp with the func/arith/linalg/scf/tensor dialect bindings is not installed",
 )
-class TestFourByteHeadReadRefusal(unittest.TestCase):
-    """One element per row spread across the lanes is refused at four bytes.
-
-    The lane spread moves two bytes, so on the device a four-byte operand reaches
-    every fourth lane and the rest read zero -- a silent wrong result, which is why
-    it is refused here and not left to the backend compiler, which accepts it.
-    """
+class TestFourByteHeadRead(unittest.TestCase):
+    """FP32 statistics use a one-element load followed by a 32-lane splat."""
 
     @staticmethod
     def _per_row_operand_spec(dtype):
@@ -996,17 +993,14 @@ class TestFourByteHeadReadRefusal(unittest.TestCase):
             coords_per_arg=[[d0, d1, d2], [d1, sympy.Integer(0)], [d0, d1, d2]],
         )
 
-    def test_a_per_row_operand_at_fp32_is_refused(self):
+    def test_a_per_row_operand_at_fp32_is_emitted(self):
         from torch_spyre._inductor.codegen.ktir import generate_ktir
 
-        with self.assertRaisesRegex(
-            NotImplementedError,
-            "one element per row spread across the lanes of a 4-byte",
-        ):
-            generate_ktir(
-                "k_per_row_fp32",
-                [self._per_row_operand_spec(DataFormats.IEEE_FP32)],
-            )
+        emitted = generate_ktir(
+            "k_per_row_fp32", [self._per_row_operand_spec(DataFormats.IEEE_FP32)]
+        )
+        self.assertIn("affine_map<(d0, d1, d2) -> (d1, 0)>", emitted)
+        self.assertIn("tensor<512x1xf32>", emitted)
 
     def test_the_same_shape_at_fp16_is_still_emitted(self):
         """The control: only the width differs, so the width is what decides."""
@@ -1017,36 +1011,6 @@ class TestFourByteHeadReadRefusal(unittest.TestCase):
             [self._per_row_operand_spec(DataFormats.SEN169_FP16)],
         )
         self.assertIn("affine_map<(d0, d1, d2) -> (d1, 0)>", emitted)
-
-    def test_lifting_the_refusal_emits_the_head_read_the_device_gets_wrong(self):
-        """What the emitter hands the backend if the refusal is removed.
-
-        The refusal is a stopgap for a gap in the backend compiler's lane spread,
-        and is meant to go when that is fixed.  This pins the KTIR it stands in
-        front of, so lifting it is a visible, deliberate step: the head read is the
-        ``(d1, 0)`` map over a one-element-per-row tile, spelled at four bytes.  It
-        is the form the backend accepts and the device runs wrong -- the operand
-        in every fourth lane and zeros in the rest -- so this test passing says
-        what is emitted, not that it is correct.
-
-        When the backend's four-byte lane spread is fixed:
-
-        * delete ``_spreads_head_per_row`` and its check in the pointwise plan;
-        * delete the refusal test above and this one;
-        * keep the fp16 and single-value tests, which are about forms that never
-          went through it, and re-measure ``(256, 1)`` at fp32 on the device.
-        """
-        from unittest import mock
-
-        from torch_spyre._inductor.codegen import ktir
-
-        with mock.patch.object(ktir, "_spreads_head_per_row", return_value=False):
-            emitted = ktir.generate_ktir(
-                "k_per_row_fp32_lifted",
-                [self._per_row_operand_spec(DataFormats.IEEE_FP32)],
-            )
-        self.assertIn("affine_map<(d0, d1, d2) -> (d1, 0)>", emitted)
-        self.assertIn("tensor<512x1xf32>", emitted)
 
     def test_a_single_value_at_fp32_is_still_read(self):
         """A scalar is one value, not one per row, and is measured exact at fp32.
@@ -1261,6 +1225,161 @@ class TestHbmPoolIntermediates(unittest.TestCase):
                     ),
                     2,
                 )
+
+
+@unittest.skipUnless(_mlir_ktdp_available(), "KTIR bindings are required")
+class TestNumericCastEmission(unittest.TestCase):
+    def test_row_major_casts_keep_physical_strides(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        for kind in ("dl16tofp32", "fp32todl16"):
+            with self.subTest(kind=kind):
+                text = generate_ktir(kind, [make_numeric_cast_spec(kind)])
+                self.assertIn("sizes: [2, 3, 1, 64], strides: [192, 64, 64, 1]", text)
+                self.assertIn("sizes: [2, 6, 1, 32], strides: [192, 32, 32, 1]", text)
+                self.assertIn("spyreop.numeric_cast", text)
+                self.assertIn("tensor<2x3x1x64xf16>", text)
+                self.assertIn("tensor<2x6x1x32xf32>", text)
+                self.assertIn("dataflow_scheduler.work_divided", text)
+
+    def test_cast_maps_index_the_staggered_operand(self):
+        from mlir_ktdp import ir
+        from mlir_ktdp.dialects import ktdp
+
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        for kind in ("dl16tofp32", "fp32todl16"):
+            with self.subTest(kind=kind), ir.Context() as context:
+                ktdp.register_dialects(context)
+                context.load_all_available_dialects()
+                module = ir.Module.parse(
+                    generate_ktir(kind, [make_numeric_cast_spec(kind)])
+                )
+                self.assertTrue(module.operation.verify())
+                generic = next(
+                    op
+                    for op in module.body.operations[0].regions[0].blocks[0].operations
+                    if op.operation.name == "linalg.generic"
+                )
+                cast = generic.regions[0].blocks[0].operations[0]
+                widen = kind == "dl16tofp32"
+                self.assertEqual(cast.operation.name, "spyreop.numeric_cast")
+                self.assertEqual(str(cast.operands[0].type), "f16" if widen else "f32")
+                self.assertEqual(str(cast.results[0].type), "f32" if widen else "f16")
+                maps = generic.attributes["indexing_maps"]
+                identity = ir.AffineMapAttr.get(ir.AffineMap.get_identity(4))
+                staggered = ir.Attribute.parse(
+                    "affine_map<(d0, d1, d2, d3) -> "
+                    "(d0, d1 * 2 + (d3 mod 8) floordiv 4, "
+                    "d2, (d3 floordiv 8) * 4 + d3 mod 4)>"
+                )
+                self.assertEqual(maps[0 if widen else 1], identity)
+                self.assertEqual(maps[1 if widen else 0], staggered)
+
+
+@unittest.skipUnless(_mlir_ktdp_available(), "KTIR bindings are required")
+class TestFp32MeanEmission(unittest.TestCase):
+    def test_staggered_full_row_mean_has_a_memory_boundary_before_scaling(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        text = generate_ktir("mean", [make_fp32_mean_spec()])
+        self.assertIn(
+            'iterator_types = ["parallel", "reduction", "reduction", "parallel"]', text
+        )
+        self.assertIn("tensor<2x6x32xf32>", text)
+        self.assertEqual(text.count("ktdp.store"), 2)
+        first_store = text.index("ktdp.store")
+        scale_load = text.index("ktdp.load", first_store)
+        multiply = text.index("arith.mulf", scale_load)
+        self.assertLess(first_store, scale_load)
+        self.assertLess(scale_load, multiply)
+        self.assertIn("arith.constant 0.00520833349 : f32", text)
+
+
+@unittest.skipUnless(_mlir_ktdp_available(), "KTIR bindings are required")
+class TestLocalMemoryEmission(unittest.TestCase):
+    def test_core_local_intermediate_contains_only_the_local_shard(self):
+        from torch_spyre._inductor.codegen.ktir import build_kernel_plan, generate_ktir
+
+        specs = make_chained_op_specs(
+            owned=True,
+            size=[2, 8, 32],
+            dtype=DataFormats.IEEE_FP32,
+            divisions={"d1": 2},
+        )
+        plan = build_kernel_plan(specs)
+        producer, consumer = plan.steps
+        self.assertEqual(producer.out.buffer.layout.extent, (2, 4, 32))
+        self.assertEqual(producer.out.buffer.layout.strides, (128, 32, 1))
+        self.assertEqual(producer.out.index_coeffs, ((0,), (0,), (0,)))
+        self.assertEqual(consumer.ins[0][1].buffer.layout, producer.out.buffer.layout)
+        self.assertEqual(producer.ins[0][1].buffer.layout.extent, (2, 8, 32))
+        self.assertEqual(producer.ins[0][1].index_coeffs, ((0,), (4,), (0,)))
+        text = generate_ktir("local_shards", specs)
+        self.assertIn("grid = [2]", text)
+        local = [line for line in text.splitlines() if "memory_space<ct_local>" in line]
+        self.assertEqual(len(local), 2)
+        for view in local:
+            self.assertIn("sizes: [2, 4, 32], strides: [128, 32, 1]", view)
+
+    def test_local_intermediate_is_stored_and_reloaded(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        specs = make_chained_op_specs(owned=True)
+        for spec in specs:
+            for arg in spec.args:
+                if "lx" in (arg.allocation or {}):
+                    arg.allocation = {"lx": 4096}
+        text = generate_ktir("local_chain", specs)
+        views = [line for line in text.splitlines() if "memory_space<ct_local>" in line]
+        self.assertEqual(len(views), 2)
+        self.assertIn("arith.constant 2048 : index", text)
+        self.assertEqual(len({line.split("=", 1)[1] for line in views}), 1)
+        self.assertIn("ktdp.load", text[text.index("ktdp.store") :])
+        signature = next(line for line in text.splitlines() if "func.func" in line)
+        self.assertEqual(signature.count(": index"), 4)
+
+    def test_cast_mean_scale_uses_local_memory(self):
+        import dataclasses
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        cast = make_numeric_cast_spec()
+        mean = make_fp32_mean_spec()
+        # Use the same division symbols as the mean, preserving cast geometry.
+        rename = dict(zip(cast.iteration_space, mean.iteration_space, strict=True))
+        cast.iteration_space = mean.iteration_space
+        for arg in cast.args:
+            arg.device_coordinates = [
+                coord.subs(rename) for coord in arg.device_coordinates
+            ]
+        wide = cast.args[1]
+        wide.allocation, wide.arg_index = {"lx": 0}, -1
+        mean.args[0] = dataclasses.replace(
+            mean.args[0], name=wide.name, allocation={"lx": 0}, arg_index=-1
+        )
+        mean.args[1].name = "stats"
+        mean.args[1].allocation, mean.args[1].arg_index = {"lx": 4096}, -1
+        consume = dataclasses.replace(
+            mean,
+            op="rsqrt",
+            is_reduction=False,
+            op_info={},
+            args=[
+                dataclasses.replace(mean.args[1], is_input=True),
+                dataclasses.replace(
+                    mean.args[1], name="result", allocation={"hbm": None}, arg_index=1
+                ),
+            ],
+        )
+        text = generate_ktir("cast_mean", [cast, mean, consume])
+        self.assertIn("spyreop.numeric_cast", text)
+        self.assertEqual(text.count("memory_space<ct_local>"), 5)
+        self.assertEqual(text.count("ktdp.store"), 4)
+        mean_store = text.index("ktdp.store", text.index("arith.addf"))
+        scale_load = text.index("ktdp.load", mean_store)
+        scale = text.index("arith.mulf", scale_load)
+        self.assertLess(mean_store, scale_load)
+        self.assertLess(scale_load, scale)
 
 
 if __name__ == "__main__":

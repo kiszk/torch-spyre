@@ -248,6 +248,8 @@ def operand_indexing(
     in_extent: Sequence[int],
     out_coords: Sequence[sympy.Expr],
     out_extent: Sequence[int],
+    *,
+    allow_outer_permutation: bool = False,
 ) -> tuple[int | None, ...]:
     """One pointwise operand's map row against the output's axes.
 
@@ -317,10 +319,16 @@ def operand_indexing(
         used.add(found)
         matched.append(found)
         row.append(found)
-    if any(matched[i] >= matched[i + 1] for i in range(len(matched) - 1)):
+    if not allow_outer_permutation and any(
+        matched[i] >= matched[i + 1] for i in range(len(matched) - 1)
+    ):
         raise NotImplementedError(
             "OpSpec alignment: the operand's device axes are permuted against the "
             "output's, which needs a transpose (restickify) rather than a map"
+        )
+    if allow_outer_permutation and row and row[-1] not in (None, len(out_coords) - 1):
+        raise NotImplementedError(
+            "OpSpec alignment: cannot transpose within-stick lanes"
         )
     return tuple(row)
 
