@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Physical-shape and isolation contracts for native KTIR casts."""
+"""Numeric-cast planning, scalar KTIR emission, and layout contracts."""
 
 import dataclasses
 import unittest
@@ -31,7 +31,7 @@ from torch_spyre._inductor.codegen.ktir_numeric_cast import (
     plan_numeric_cast,
 )
 from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg
-from torch_spyre._inductor.propagate_layouts import _convert_layout
+from torch_spyre._inductor.propagate_layouts import _typecast_layouts
 
 
 def cast_spec(kind="dl16tofp32", size=64):
@@ -188,20 +188,16 @@ class TestNativeCastPlan(unittest.TestCase):
         self.assertEqual([buf.shape for buf in plan.buffers], [(2, 32), (1, 64)])
         self.assertTrue(all(buf.base_elements is None for buf in plan.buffers))
 
-    def test_mixed_and_nested_casts_reject_before_dialect_import(self):
+    def test_standalone_plan_rejects_mixed_and_nested_casts(self):
         spec = cast_spec()
         pointwise = dataclasses.replace(spec, op="identity")
         loop = LoopSpec(count=sympy.Integer(1), body=[spec])
         for specs in ([spec, pointwise], [pointwise, spec], [spec, spec], [loop]):
             with (
                 self.subTest(specs=specs),
-                mock.patch(
-                    "torch_spyre._inductor.codegen.ktir_numeric_cast.emit_numeric_cast"
-                ) as emit,
+                self.assertRaisesRegex(NotImplementedError, "standalone op"),
             ):
-                with self.assertRaisesRegex(NotImplementedError, "standalone op"):
-                    generate_ktir("invalid_cast", specs)
-                emit.assert_not_called()
+                plan_numeric_cast(specs)
 
     def test_rejects_incompatible_contracts(self):
         cases = [
@@ -268,6 +264,7 @@ class TestStaggeredNarrowLayout(unittest.TestCase):
                 [size // 32, 32],
                 [32, 1],
                 DataFormats.IEEE_FP32,
+                {(0, 1): size},
                 ElementArrangement.DL16_TO_FP32,
             )
             for enabled in (False, True):
@@ -275,14 +272,12 @@ class TestStaggeredNarrowLayout(unittest.TestCase):
                     self.subTest(size=size, ktir=enabled),
                     mock.patch.object(config, "ktir_emitter", enabled),
                 ):
-                    (result,) = _convert_layout(
-                        stl,
-                        MemoryDep("source", symbol, (symbol,), (size,)),
-                        source,
+                    (result,) = _typecast_layouts(
                         target,
                         MemoryDep("target", symbol, (symbol,), (size,)),
-                        ElementArrangement.STANDARD,
-                        ElementArrangement.DL16_TO_FP32,
+                        MemoryDep("source", symbol, (symbol,), (size,)),
+                        source,
+                        stl,
                     )
                     self.assertEqual(list(result.device_size), [size // 64, 64])
                     self.assertEqual(list(result.stride_map), [64, 1])
@@ -319,14 +314,18 @@ class TestNativeCastEmitter(unittest.TestCase):
         spec.core_id_to_work_slice = {symbol: sympy.Symbol("core_id")}
         text = generate_ktir("widen_multicore", [spec])
         self.assertIn("grid = [2]", text)
-        self.assertIn("tensor<4x64xf16>", text)
-        self.assertIn("tensor<8x32xf32>", text)
+        self.assertIn("memref<4x64xf16>", text)
+        self.assertIn("memref<8x32xf32>", text)
+        self.assertIn("tensor<2x64xf16>", text)
+        self.assertIn("tensor<4x32xf32>", text)
+        self.assertIn("ktdp.get_compute_tile_id", text)
         self.assertEqual(text.count("spyreop.numeric_cast"), 1)
 
-    def test_unsplit_cast_uses_configured_three_core_grid(self):
+    def test_unsplit_cast_respects_opspec_core_grid(self):
         with mock.patch.object(config, "sencores", 3):
             text = generate_ktir("widen_three_core", [cast_spec(size=192)])
-        self.assertIn("grid = [3]", text)
+        self.assertIn("grid = [1]", text)
+        self.assertNotIn("ktdp.get_compute_tile_id", text)
 
     def test_widen_load_cast_store_with_physical_shapes(self):
         text = generate_ktir("widen", [cast_spec()])
@@ -370,7 +369,7 @@ class TestNativeCastEmitter(unittest.TestCase):
                 self.assertEqual(text.count("ktdp.load"), 1)
                 self.assertEqual(text.count("ktdp.store"), 1)
 
-    def test_numeric_cast_connects_device_tensors(self):
+    def test_numeric_cast_connects_scalar_elements_in_generic(self):
         from mlir_ktdp import ir
         from mlir_ktdp.dialects import ktdp
 
@@ -382,27 +381,54 @@ class TestNativeCastEmitter(unittest.TestCase):
                     module = ir.Module.parse(
                         generate_ktir("mapped_cast", [cast_spec(kind, size)])
                     )
+                    self.assertTrue(module.operation.verify())
                     function = module.body.operations[0]
-                    conversion = next(
+                    generic = next(
                         op
                         for op in function.regions[0].blocks[0].operations
-                        if op.operation.name == "spyreop.numeric_cast"
+                        if op.operation.name == "linalg.generic"
                     )
+                    body = generic.regions[0].blocks[0]
+                    conversion = body.operations[0]
+                    self.assertEqual(conversion.operation.name, "spyreop.numeric_cast")
                     self.assertEqual(str(conversion.attributes["kind"]), f'"{kind}"')
+                    self.assertEqual(conversion.operands[0], body.arguments[0])
                     self.assertEqual(
-                        conversion.operands[0].owner.operation.name, "ktdp.load"
+                        generic.operands[0].owner.operation.name, "ktdp.load"
                     )
                     self.assertEqual(
                         str(conversion.operands[0].type),
+                        "f16" if kind == "dl16tofp32" else "f32",
+                    )
+                    self.assertEqual(
+                        str(conversion.results[0].type),
+                        "f32" if kind == "dl16tofp32" else "f16",
+                    )
+                    self.assertEqual(
+                        str(generic.operands[0].type),
                         f"tensor<{size // (64 if kind == 'dl16tofp32' else 32)}x"
                         f"{64 if kind == 'dl16tofp32' else 32}x"
                         f"{'f16' if kind == 'dl16tofp32' else 'f32'}>",
                     )
                     self.assertEqual(
-                        str(conversion.results[0].type),
+                        str(generic.results[0].type),
                         f"tensor<{size // (32 if kind == 'dl16tofp32' else 64)}x"
                         f"{32 if kind == 'dl16tofp32' else 64}x"
                         f"{'f32' if kind == 'dl16tofp32' else 'f16'}>",
+                    )
+                    maps = generic.attributes["indexing_maps"]
+                    identity = ir.AffineMapAttr.get(ir.AffineMap.get_identity(2))
+                    staggered = ir.Attribute.parse(
+                        "affine_map<(d0, d1) -> "
+                        "(d0 * 2 + (d1 mod 8) floordiv 4, "
+                        "(d1 floordiv 8) * 4 + d1 mod 4)>"
+                    )
+                    widen = kind == "dl16tofp32"
+                    self.assertEqual(maps[0 if widen else 1], identity)
+                    self.assertEqual(maps[1 if widen else 0], staggered)
+                    self.assertEqual(body.operations[-1].operation.name, "linalg.yield")
+                    self.assertEqual(
+                        body.operations[-1].operands[0], conversion.results[0]
                     )
 
     def test_baked_signature_and_addresses(self):
