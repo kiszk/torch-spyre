@@ -820,6 +820,36 @@ def test_compiled_transpose_restickify_padded_valid_elements():
     assert out_stl.valid_elements[stick_key] == S
 
 
+def test_restickify_broadcast_with_no_matching_stick_variable():
+    from torch_spyre._C import DataFormats
+
+    row, feature = sympy.symbols("row feature", integer=True, nonnegative=True)
+    source = SpyreTensorLayout([2, 32], [32, 1], DataFormats.IEEE_FP32, {(0, 1): 64})
+    output = SpyreTensorLayout(
+        [4, 64, 32], [2048, 1, 64], DataFormats.IEEE_FP32, {(0, 2): 128, (1,): 64}
+    )
+    host = FixedLayout(torch.device("cpu"), torch.float32, [64], [1])
+    read = MemoryDep("frequency", feature, (row, feature), (128, 64))
+    write = MemoryDep("product", row * 64 + feature, (row, feature), (128, 64))
+
+    needed, target = pass_utils.compute_restickify_needed(
+        source, host, read, output, write
+    )
+
+    # Each frequency gets its own stick head and broadcasts along the row
+    # variable, which does not appear in the frequency's read index.
+    assert needed and target is not None
+    assert list(target.device_size) == [64, 32]
+    assert list(target.stride_map) == [1, 0]
+    assert pass_utils.device_coordinates(target, read) == [feature, 0]
+    assert pass_utils.stick_compatible(
+        [
+            pass_utils.device_coordinates(target, read),
+            pass_utils.device_coordinates(output, write),
+        ]
+    )
+
+
 def test_compute_size1_restickify_layout_indirect_access():
     """Indirect-access tensors (x[i]) must not return None from compute_size1_restickify_layout.
 

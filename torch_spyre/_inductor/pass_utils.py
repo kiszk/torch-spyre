@@ -3919,6 +3919,19 @@ def compute_restickify_needed(
     target = compute_restickify_target_layout(
         in_stl, in_host, target_stick, ic, idc, arg=arg
     )
+    if (
+        target is None
+        and in_stick_offset_free
+        and target_stick.free_symbols
+        and target_stick.free_symbols.isdisjoint(in_dep.index.free_symbols)
+    ):
+        # A broadcast operand has no dimension matching the consumer's stick.
+        # Move its elements onto separate sticks, then broadcast each stick head.
+        target = compute_size1_restickify_layout(in_stl, in_host, ic, idc, arg=arg)
+        if target is not None and not stick_compatible(
+            [device_coordinates(target, in_dep, ind_sizes, op=op), out_idc]
+        ):
+            target = None
     return True, sparse_target if target is None else target
 
 

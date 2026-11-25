@@ -77,6 +77,7 @@ from torch_spyre._inductor.codegen.opspec_utils import (
 from torch_spyre._inductor.constants import (
     ABSMAX_OP,
     MAX_POOL_SIZE_BYTES,
+    RESTICKIFY_OP,
     STAGGERED_EAS,
 )
 from torch_spyre._inductor.logging_utils import get_inductor_logger
@@ -432,14 +433,13 @@ class Indexing:
     origin; a non-zero offset would be an addressing decision, and addressing is
     ``Access.index_coeffs``' business.
 
-    A row is otherwise a bare dim index per position, which is every map in scope
-    and not every map there is: a *linearised* map such as
-    ``(d0, d1, d2, d3, d4) -> (d0, d2 * 64 + d3, d4)`` needs (coefficient, dim)
-    terms, so nothing here generalises to one for free.
+    A row normally uses bare dimension indices. Relayouts also use affine
+    expression strings, including constant multiplication, floor division and
+    modulo, to relate the operands' physical coordinates.
     """
 
     iters: tuple[str, ...]  # PARALLEL | REDUCTION, one per iteration dim
-    maps: tuple[tuple[int | None, ...], ...]  # [operand][position] -> dim or const 0
+    maps: tuple[tuple[int | str | None, ...], ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -511,6 +511,14 @@ def dtype_of(spec: OpSpec) -> DataFormats:
     carried into emission where the choice is no longer visible.
     """
     formats = {arg.device_dtype for arg in spec.args}
+    if spec.op == "int32tofp32":
+        if not all(
+            arg.device_dtype
+            == (DataFormats.IEEE_INT32 if arg.is_input else DataFormats.IEEE_FP32)
+            for arg in spec.args
+        ):
+            raise NotImplementedError("int32tofp32 requires i32 input and f32 output")
+        return DataFormats.IEEE_FP32
     if len(formats) != 1:
         raise NotImplementedError(
             f"OpSpec->KTIR: {spec.op!r} mixes device formats "
@@ -1141,6 +1149,70 @@ def _broadcast_surface(
     return Surface.GENERIC, Indexing(iters=(PARALLEL,) * rank, maps=(*rows, identity))
 
 
+def _relayout_indexing(
+    out: TensorArg, inputs: Sequence[TensorArg], accesses: dict[str, Access]
+) -> Indexing:
+    """Map physical output coordinates to the same logical input elements.
+
+    Recover each logical coordinate from its outer-stick and lane coordinates.
+    Substitution into the input coordinates describes the movement entirely in
+    the generic; buffer views retain their actual physical sizes and strides.
+    """
+    import sympy
+
+    shape = accesses[buf_id(out)].extent
+    dims = [sympy.Symbol(f"d{i}", integer=True) for i in range(len(shape))]
+    coordinates = [sympy.sympify(c) for c in out.device_coordinates]
+    bindings = {
+        c: d
+        for c, d, size in zip(coordinates, dims, shape, strict=True)
+        if isinstance(c, sympy.Symbol) and size > 1
+    }
+    for c, d in zip(coordinates, dims, strict=True):
+        if not isinstance(c, sympy.Mod) or not isinstance(c.args[0], sympy.Symbol):
+            continue
+        symbol, width = c.args
+        outer = sympy.floor(symbol / width)
+        chunks = [i for i, coord in enumerate(coordinates[:-1]) if coord == outer]
+        if len(chunks) > 1:
+            raise NotImplementedError("relayout requires one outer-stick coordinate")
+        bindings[symbol] = (dims[chunks[0]] * width if chunks else 0) + d
+
+    def affine(expr):
+        expr = sympy.sympify(expr)
+        if expr in dims:
+            return str(expr)
+        if expr.is_Integer:
+            return str(int(expr))
+        if isinstance(expr, sympy.Add):
+            return "(" + " + ".join(affine(a) for a in expr.args) + ")"
+        if (
+            isinstance(expr, sympy.Mul)
+            and sum(bool(a.free_symbols) for a in expr.args) <= 1
+        ):
+            return "(" + " * ".join(affine(a) for a in expr.args) + ")"
+        if isinstance(expr, sympy.floor):
+            numerator, denominator = sympy.fraction(expr.args[0])
+            if denominator.is_Integer and denominator > 0:
+                return f"({affine(numerator)} floordiv {int(denominator)})"
+        if isinstance(expr, sympy.Mod) and expr.args[1].is_Integer and expr.args[1] > 0:
+            return f"({affine(expr.args[0])} mod {int(expr.args[1])})"
+        raise NotImplementedError(f"unsupported relayout affine coordinate {expr}")
+
+    maps = tuple(
+        tuple(
+            "0" if size == 1 else affine(sympy.sympify(c).xreplace(bindings))
+            for c, size in zip(
+                arg.device_coordinates, accesses[buf_id(arg)].extent, strict=True
+            )
+        )
+        for arg in inputs
+    )
+    return Indexing(
+        iters=(PARALLEL,) * len(shape), maps=(*maps, tuple(range(len(shape))))
+    )
+
+
 def _access(
     arg: TensorArg,
     extent: Sequence[Any],
@@ -1712,10 +1784,10 @@ class KernelPlan:
             native.device_dtype != DataFormats.SEN169_FP16
             or wide.device_dtype != DataFormats.IEEE_FP32
             or _arrangement(native) != ElementArrangement.STANDARD
-            or _arrangement(wide) not in STAGGERED_EAS
+            or _arrangement(wide) not in (*STAGGERED_EAS, ElementArrangement.STANDARD)
         ):
             raise NotImplementedError(
-                "numeric cast requires Standard DL16 and Staggered FP32"
+                "numeric cast requires Standard DL16 and Standard or Staggered FP32"
             )
         accesses = []
         for arg in (source, target):
@@ -1787,6 +1859,9 @@ class KernelPlan:
             buf_id(target),
             True,
             stage=stage,
+            attrs=(
+                ("standard_fp32", _arrangement(wide) == ElementArrangement.STANDARD),
+            ),
         )
 
     def _compute_step(
@@ -1949,7 +2024,10 @@ class KernelPlan:
             # The two shapes a pointwise op can take, on the same bit that chose
             # the arm: the arm says what can be spelled, ``broadcast`` says what
             # has to be.
-            if broadcast:
+            if spec.op in ("identity", RESTICKIFY_OP):
+                surface = Surface.GENERIC
+                indexing = _relayout_indexing(out, inputs, accesses)
+            elif broadcast:
                 surface, indexing = _broadcast_surface(arm, out, inputs, accesses)
             else:
                 surface, indexing = _parallel_surface(
@@ -2948,8 +3026,8 @@ class KtirBuilder:
         return self.val(arith.ConstantOp(self.index_t, int(value)))
 
     @staticmethod
-    def _affine_map(rank: int, row: Sequence[int | None]):
-        """One ``Indexing`` row as a projection of a ``rank``-dim iteration nest.
+    def _affine_map(rank: int, row: Sequence[int | str | None]):
+        """One ``Indexing`` row as an affine map of a ``rank``-dim iteration nest.
 
         ``(0, 1, 2)`` of rank 4 is ``(d0, d1, d2, d3) -> (d0, d1, d2)``: the row is
         one dim index per result position, so the map has ``rank`` dims, no
@@ -2962,6 +3040,13 @@ class KtirBuilder:
         axis it does not walk.  ``get_constant`` is the mechanism ``coord_set``
         already builds its bounds out of.
         """
+        if any(isinstance(dim, str) for dim in row):
+            dims = ", ".join(f"d{i}" for i in range(rank))
+            results = ", ".join(
+                dim if isinstance(dim, str) else "0" if dim is None else f"d{dim}"
+                for dim in row
+            )
+            return ir.AffineMapAttr.parse(f"affine_map<({dims}) -> ({results})>").value
         return ir.AffineMap.get(
             rank,
             0,
@@ -3349,6 +3434,26 @@ class KtirBuilder:
     #
     # A repeated key here is ruff F601, so an op cannot be declared twice.
     RECIPES: ClassVar[dict[str, Recipe]] = {
+        "int32tofp32": Recipe(
+            arity=1,
+            arms=Arm(
+                kind=BindingKind.PAYLOAD,
+                binding=_written_here(lambda x: arith.sitofp(ir.F32Type.get(), x)),
+                dtypes=(DataFormats.IEEE_FP32,),
+            ),
+        ),
+        "identity": Recipe(
+            arity=1,
+            arms=Arm(kind=BindingKind.PAYLOAD, binding=lambda: spyreop.identity),
+        ),
+        RESTICKIFY_OP: Recipe(
+            arity=1,
+            arms=Arm(kind=BindingKind.PAYLOAD, binding=lambda: spyreop.identity),
+        ),
+        "floor": Recipe(
+            arity=1,
+            arms=Arm(kind=BindingKind.PAYLOAD, binding=lambda: math.floor),
+        ),
         # ``add``, ``mul`` and ``sub`` each have two arms: a NAMED linalg op for
         # the common aligned case, and an ``arith`` scalar fallback for broadcast
         # operands.  A named linalg op states its own identity indexing, so a
@@ -3749,6 +3854,8 @@ class KtirBuilder:
         maps = [identity, staggered]
         if step.op == "fp32todl16":
             maps.reverse()
+            if dict(step.attrs).get("standard_fp32"):
+                ins = [self._emit_fp32_relayout(ins[0], to_staggered=True)]
 
         def body(element, unused):
             return spyreop.numeric_cast(elt_t, element, step.op)
@@ -3763,7 +3870,33 @@ class KtirBuilder:
         self.val(result).owner.attributes["dataflow_scheduler.work_divided"] = (
             ir.UnitAttr.get()
         )
+        if step.op == "dl16tofp32" and dict(step.attrs).get("standard_fp32"):
+            return self._emit_fp32_relayout(result, to_staggered=False)
         return result
+
+    def _emit_fp32_relayout(self, value, *, to_staggered: bool):
+        value = self.val(value)
+        shape = list(ir.RankedTensorType(value.type).shape)
+        rank = len(shape)
+        axis = max(0, rank - 3)
+        coords = [ir.AffineDimExpr.get(i) for i in range(rank)]
+        packet, lane = coords[axis], coords[-1]
+
+        def div(expr, size):
+            return ir.AffineExpr.get_floor_div(expr, ir.AffineConstantExpr.get(size))
+
+        coords[axis] = div(packet, 2) * 2 + div(lane % 8, 4)
+        coords[-1] = (packet % 2) * 16 + div(lane, 8) * 4 + lane % 4
+        maps = [ir.AffineMap.get_identity(rank), ir.AffineMap.get(rank, 0, coords)]
+        if not to_staggered:
+            maps.reverse()
+        dest = self.val(tensor.EmptyOp(shape, ir.F32Type.get()))
+        return linalg.generic(
+            inputs=[value],
+            outputs=[dest],
+            indexing_maps=maps,
+            iterator_types=[PARALLEL] * rank,
+        )(lambda element, unused: spyreop.identity(element))
 
     def _emit_reduce(self, combine: Callable, ins: Sequence, step: ComputeStep):
         """``linalg.reduce`` over ``step.reduce_dims``, folding with ``combine``.

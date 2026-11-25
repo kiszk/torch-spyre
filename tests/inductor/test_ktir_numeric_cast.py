@@ -255,6 +255,35 @@ class TestNativeCastPlan(unittest.TestCase):
 
 
 class TestStaggeredNarrowLayout(unittest.TestCase):
+    def test_standard_fp32_uses_standard_dl16_on_the_ktir_path(self):
+        symbol = sympy.Symbol("i", integer=True, nonnegative=True)
+        source = FixedLayout(torch.device("cpu"), torch.float32, [192], [1])
+        target = FixedLayout(torch.device("cpu"), torch.float16, [192], [1])
+        stl = SpyreTensorLayout(
+            [6, 32],
+            [32, 1],
+            DataFormats.IEEE_FP32,
+            {(0, 1): 192},
+            ElementArrangement.STANDARD,
+        )
+        for enabled, arrangement in (
+            (True, ElementArrangement.STANDARD),
+            (False, ElementArrangement.FP32_TO_DL16),
+        ):
+            with (
+                self.subTest(ktir=enabled),
+                mock.patch.object(config, "ktir_emitter", enabled),
+            ):
+                (result,) = _typecast_layouts(
+                    target,
+                    MemoryDep("target", symbol, (symbol,), (192,)),
+                    MemoryDep("source", symbol, (symbol,), (192,)),
+                    source,
+                    stl,
+                )
+                self.assertEqual(result.element_arrangement, arrangement)
+                self.assertEqual(list(result.device_size), [3, 64])
+
     def test_two_packets_restore_a_standard_stick(self):
         symbol = sympy.Symbol("i", integer=True, nonnegative=True)
         for size in (64, 192):

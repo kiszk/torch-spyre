@@ -112,6 +112,49 @@ module {
             self.EXPECTED_ADD_KTIR,
         )
 
+    def test_int32_conversion_preserves_the_input_type(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        spec = make_op_spec(
+            "int32tofp32", inputs=1, size=[4, 32], dtype=DataFormats.IEEE_FP32
+        )
+        spec.args[0].device_dtype = DataFormats.IEEE_INT32
+        emitted = generate_ktir("positions", [spec])
+        self.assertIn("tensor<4x32xi32>", emitted)
+        self.assertIn("arith.sitofp %in : i32 to f32", emitted)
+        self.assertIn("tensor<4x32xf32>", emitted)
+
+    def test_restickify_is_an_identity_generic_with_affine_indexing(self):
+        import sympy
+
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+        from torch_spyre._inductor.constants import RESTICKIFY_OP
+
+        row, feature = sympy.symbols("row feature", integer=True)
+        spec = make_op_spec(
+            RESTICKIFY_OP,
+            inputs=1,
+            dtype=DataFormats.IEEE_FP32,
+            sizes=[[32, 2, 32], [1, 64, 32]],
+            coords_per_arg=[
+                [row, sympy.floor(feature / 32), feature % 32],
+                [sympy.floor(row / 32), feature, row % 32],
+            ],
+            space={row: (32, 1), feature: (64, 1)},
+        )
+        emitted = generate_ktir("restickify", [spec])
+        self.assertIn("(d2 + d0 * 32, d1 floordiv 32, d1 mod 32)", emitted)
+        self.assertIn("spyreop.identity %in : f32", emitted)
+        self.assertIn("sizes: [32, 2, 32], strides: [64, 32, 1]", emitted)
+        self.assertIn("sizes: [1, 64, 32], strides: [2048, 32, 1]", emitted)
+        # Both access tiles keep their memory coordinates in the usual order.
+        orders = {
+            line.split("access_tile_order = ")[1].split(",")[0]
+            for line in emitted.splitlines()
+            if "access_tile_order = " in line
+        }
+        self.assertEqual(len(orders), 1)
+
 
 @unittest.skipUnless(
     _mlir_ktdp_available(),
@@ -1229,6 +1272,28 @@ class TestHbmPoolIntermediates(unittest.TestCase):
 
 @unittest.skipUnless(_mlir_ktdp_available(), "KTIR bindings are required")
 class TestNumericCastEmission(unittest.TestCase):
+    def test_standard_fp32_casts_use_an_explicit_identity_relayout(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        for kind in ("dl16tofp32", "fp32todl16"):
+            with self.subTest(kind=kind):
+                spec = make_numeric_cast_spec(kind)
+                wide = next(
+                    arg
+                    for arg in spec.args
+                    if arg.device_dtype == DataFormats.IEEE_FP32
+                )
+                wide.element_arrangement = ElementArrangement.STANDARD
+                emitted = generate_ktir(kind, [spec])
+                self.assertEqual(emitted.count("spyreop.identity"), 1)
+                self.assertEqual(emitted.count("spyreop.numeric_cast"), 1)
+                cast = emitted.index("spyreop.numeric_cast")
+                relayout = emitted.index("spyreop.identity")
+                self.assertEqual(cast < relayout, kind == "dl16tofp32")
+                self.assertIn(
+                    "sizes: [2, 6, 1, 32], strides: [192, 32, 32, 1]", emitted
+                )
+
     def test_row_major_casts_keep_physical_strides(self):
         from torch_spyre._inductor.codegen.ktir import generate_ktir
 

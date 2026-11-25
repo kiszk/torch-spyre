@@ -662,6 +662,10 @@ def _typecast_layouts(
         out_ea = ElementArrangement.QFP8CH
     else:
         out_ea = DtypeOpTable.ea_map(ea_src_dtype, output.dtype, input_ea)
+        if config.ktir_emitter and out_ea == ElementArrangement.FP32_TO_DL16:
+            # KTIR materializes Standard -> Staggered FP32 with an identity
+            # generic before narrowing, so the DL16 result is Standard.
+            out_ea = ElementArrangement.STANDARD
         # A stick dim with no host dim, or only a size-1 one (0-dim, (1,), (2, 1)),
         # holds a single element at position 0, which every arrangement leaves in
         # place. Staggering is a no-op there and EA in DCI cannot permute.

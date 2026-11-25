@@ -1723,6 +1723,8 @@ class TestAPayloadWithNoNamedOpGetsAGeneric(unittest.TestCase):
                     spec = make_op_spec(op, inputs=recipe.arity, dtype=dtype)
                 else:
                     spec = make_op_spec(op, inputs=recipe.arity)
+                if op == "int32tofp32":
+                    spec.args[0].device_dtype = DataFormats.IEEE_INT32
                 [step] = ktir.build_kernel_plan([spec]).steps
                 self.assertEqual(step.attrs, ())
 
